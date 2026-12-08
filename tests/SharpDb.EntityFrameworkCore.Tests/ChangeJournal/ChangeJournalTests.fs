@@ -1,0 +1,288 @@
+namespace SharpDb.EntityFrameworkCore.Tests.ChangeJournal
+
+open System
+open System.ComponentModel
+open Microsoft.Data.Sqlite
+open Microsoft.EntityFrameworkCore
+open SharpDb
+open SharpDb.EntityFrameworkCore
+open SharpDb.EntityFrameworkCore.Repositories
+open Xunit
+
+module ChangeJournalTests =
+
+    type JournalEntity() =
+        member val Id = 0 with get, set
+        member val Name = "" with get, set
+
+    type JournalNotifyingEntity() =
+        let propertyChanging =
+            Event<PropertyChangingEventHandler, PropertyChangingEventArgs>()
+
+        let propertyChanged = Event<PropertyChangedEventHandler, PropertyChangedEventArgs>()
+        let mutable id = 0
+        let mutable name = ""
+
+        member this.Id
+            with get () = id
+            and set v =
+                propertyChanging.Trigger(this, PropertyChangingEventArgs("Id"))
+                id <- v
+                propertyChanged.Trigger(this, PropertyChangedEventArgs("Id"))
+
+        member this.Name
+            with get () = name
+            and set v =
+                propertyChanging.Trigger(this, PropertyChangingEventArgs("Name"))
+                name <- v
+                propertyChanged.Trigger(this, PropertyChangedEventArgs("Name"))
+
+        interface INotifyPropertyChanging with
+            [<CLIEvent>]
+            member _.PropertyChanging = propertyChanging.Publish
+
+        interface INotifyPropertyChanged with
+            [<CLIEvent>]
+            member _.PropertyChanged = propertyChanged.Publish
+
+    type JournalDbContext(ctx: DbContextOptions<JournalDbContext>) =
+        inherit DbContext(ctx)
+
+        [<Microsoft.FSharp.Core.DefaultValue>]
+        val mutable Entities: DbSet<JournalEntity>
+
+        [<Microsoft.FSharp.Core.DefaultValue>]
+        val mutable NotifyingEntities: DbSet<JournalNotifyingEntity>
+
+        override _.OnModelCreating(modelBuilder: ModelBuilder) =
+            modelBuilder.Entity<JournalEntity>().HasKey("Id") |> ignore
+
+            modelBuilder.Entity<JournalEntity>().Property(_.Id).ValueGeneratedOnAdd()
+            |> ignore
+
+            modelBuilder.Entity<JournalNotifyingEntity>().HasKey("Id") |> ignore
+
+            modelBuilder.Entity<JournalNotifyingEntity>().Property(_.Id).ValueGeneratedOnAdd()
+            |> ignore
+
+    type JournalUnitOfWork(ctxFactory: IDbContextFactory<JournalDbContext>) =
+        inherit UnitOfWork<JournalDbContext>(ctxFactory)
+        member this.PrivateContext = this.DbContext
+
+        member this.Repository =
+            this.GetRepository(fun ctx -> DefaultRepository<JournalEntity>(ctx))
+
+        member this.NotifyingRepository =
+            this.GetRepository(fun ctx -> DefaultRepository<JournalNotifyingEntity>(ctx))
+
+    type SqliteJournalContextFactory() =
+        let connection =
+            new SqliteConnection($"Data Source={Guid.NewGuid()};mode=memory;cache=shared;")
+
+        interface IDisposable with
+            member _.Dispose() =
+                if connection.State = System.Data.ConnectionState.Open then
+                    connection.Close()
+
+                connection.Dispose()
+
+        interface IDbContextFactory<JournalDbContext> with
+            member _.CreateDbContext() =
+                if connection.State <> System.Data.ConnectionState.Open then
+                    connection.Open()
+
+                let options =
+                    DbContextOptionsBuilder<JournalDbContext>().UseSqlite(connection).Options
+
+                let ctx = new JournalDbContext(options)
+                ctx.Database.EnsureCreated() |> ignore
+                ctx
+
+    let private seedEntity (uow: JournalUnitOfWork) (name: string) =
+        let entity = JournalEntity(Name = name)
+        uow.Repository.Add(entity)
+        uow.SaveChanges() |> ignore
+        entity
+
+    [<Fact>]
+    let ``InTransaction rollback restores modified property values without save`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = seedEntity uow "Original"
+
+        let result =
+            uow.InTransaction(fun () ->
+                entity.Name <- "Changed"
+                ActionState.Abort("boom"))
+
+        Assert.False(result.IsSuccess)
+        Assert.Equal("Original", entity.Name)
+        Assert.Equal(EntityState.Unchanged, uow.PrivateContext.Entry(entity).State)
+
+    [<Fact>]
+    let ``InTransaction rollback restores Modified state and values`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = seedEntity uow "Original"
+
+        let result =
+            uow.InTransaction(fun () ->
+                entity.Name <- "Changed"
+                uow.Repository.Update(entity)
+                Assert.Equal(EntityState.Modified, uow.PrivateContext.Entry(entity).State)
+                ActionState.Abort("boom"))
+
+        Assert.False(result.IsSuccess)
+        Assert.Equal("Original", entity.Name)
+        Assert.Equal(EntityState.Unchanged, uow.PrivateContext.Entry(entity).State)
+
+    [<Fact>]
+    let ``InTransaction rollback restores Deleted entity`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = seedEntity uow "ToDelete"
+
+        let result =
+            uow.InTransaction(fun () ->
+                uow.Repository.Delete(entity)
+                Assert.Equal(EntityState.Deleted, uow.PrivateContext.Entry(entity).State)
+                ActionState.Abort("boom"))
+
+        Assert.False(result.IsSuccess)
+        Assert.Equal(EntityState.Unchanged, uow.PrivateContext.Entry(entity).State)
+
+        Assert.True(
+            uow.PrivateContext.Set<JournalEntity>()
+            |> Seq.exists (fun e -> e.Name = "ToDelete")
+        )
+
+    [<Fact>]
+    let ``InTransaction rollback restores Detached entity state`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = seedEntity uow "Original"
+
+        let result =
+            uow.InTransaction(fun () ->
+                uow.Repository.Detach(entity)
+                Assert.Equal(EntityState.Detached, uow.PrivateContext.Entry(entity).State)
+                ActionState.Abort("boom"))
+
+        Assert.False(result.IsSuccess)
+        Assert.Equal(EntityState.Unchanged, uow.PrivateContext.Entry(entity).State)
+
+    [<Fact>]
+    let ``InTransaction nested savepoint rolls back only inner changes`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let mutable innerEntity = Unchecked.defaultof<JournalEntity>
+
+        let result =
+            uow.InTransaction(fun () ->
+                let outerEntity = JournalEntity(Name = "Outer")
+                uow.Repository.Add(outerEntity)
+                uow.SaveChanges() |> ignore
+
+                let inner =
+                    uow.InTransaction(fun () ->
+                        innerEntity <- JournalEntity(Name = "Inner")
+                        uow.Repository.Add(innerEntity)
+                        uow.SaveChanges() |> ignore
+                        ActionState.Abort("inner boom"))
+
+                Assert.False(inner.IsSuccess)
+                Assert.Equal(EntityState.Detached, uow.PrivateContext.Entry(innerEntity).State)
+                ActionState.Complete())
+
+        Assert.True(result.IsSuccess)
+
+        Assert.True(
+            uow.PrivateContext.Set<JournalEntity>()
+            |> Seq.exists (fun e -> e.Name = "Outer")
+        )
+
+        Assert.False(
+            uow.PrivateContext.Set<JournalEntity>()
+            |> Seq.exists (fun e -> e.Name = "Inner")
+        )
+
+    [<Fact>]
+    let ``Sequential transactions restore independently`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = seedEntity uow "Original"
+
+        let aborted =
+            uow.InTransaction(fun () ->
+                entity.Name <- "Aborted"
+                ActionState.Abort("boom"))
+
+        Assert.False(aborted.IsSuccess)
+        Assert.Equal("Original", entity.Name)
+
+        let committed =
+            uow.InTransaction(fun () ->
+                entity.Name <- "Committed"
+                uow.SaveChanges() |> ignore
+                ActionState.Complete())
+
+        Assert.True(committed.IsSuccess)
+        Assert.Equal("Committed", entity.Name)
+
+        Assert.True(
+            uow.PrivateContext.Set<JournalEntity>()
+            |> Seq.exists (fun e -> e.Name = "Committed")
+        )
+
+    [<Fact>]
+    let ``DiscardChanges inside transaction restores values and keeps tracker`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = seedEntity uow "Original"
+
+        let result =
+            uow.InTransaction(fun () ->
+                entity.Name <- "Changed"
+                uow.DiscardChanges()
+                Assert.Equal("Original", entity.Name)
+                ActionState.Complete())
+
+        Assert.True(result.IsSuccess)
+        Assert.Equal("Original", entity.Name)
+        Assert.Equal(EntityState.Unchanged, uow.PrivateContext.Entry(entity).State)
+        Assert.NotEmpty(uow.PrivateContext.ChangeTracker.Entries())
+
+    [<Fact>]
+    let ``InTransaction rollback restores notifying entity property values without save`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = JournalNotifyingEntity()
+        entity.Name <- "Original"
+        uow.NotifyingRepository.Add(entity)
+        uow.SaveChanges() |> ignore
+
+        let result =
+            uow.InTransaction(fun () ->
+                entity.Name <- "Changed"
+                ActionState.Abort("boom"))
+
+        Assert.False(result.IsSuccess)
+        Assert.Equal("Original", entity.Name)
+        Assert.Equal(EntityState.Unchanged, uow.PrivateContext.Entry(entity).State)
+
+    [<Fact>]
+    let ``InTransaction rollback restores multiple sequential property changes`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = seedEntity uow "Original"
+
+        let result =
+            uow.InTransaction(fun () ->
+                entity.Name <- "Changed1"
+                entity.Name <- "Changed2"
+                entity.Name <- "Changed3"
+                ActionState.Abort("boom"))
+
+        Assert.False(result.IsSuccess)
+        Assert.Equal("Original", entity.Name)
+        Assert.Equal(EntityState.Unchanged, uow.PrivateContext.Entry(entity).State)
