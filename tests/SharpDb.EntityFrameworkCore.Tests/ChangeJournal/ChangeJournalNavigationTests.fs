@@ -1,6 +1,7 @@
 namespace SharpDb.EntityFrameworkCore.Tests.ChangeJournal
 
 open System
+open System.ComponentModel
 open Microsoft.Data.Sqlite
 open Microsoft.EntityFrameworkCore
 open SharpDb
@@ -13,6 +14,7 @@ module ChangeJournalNavigationTests =
         member val Id = 0 with get, set
         member val Name = "" with get, set
         member val Lines = ResizeArray<OrderLine>() with get, set
+        member val Tags = ResizeArray<Tag>() with get, set
 
     and OrderLine() =
         member val Id = 0 with get, set
@@ -20,15 +22,62 @@ module ChangeJournalNavigationTests =
         member val Order = Unchecked.defaultof<Order> with get, set
         member val Sku = "" with get, set
 
+    and Tag() =
+        member val Id = 0 with get, set
+        member val Name = "" with get, set
+        member val Orders = ResizeArray<Order>() with get, set
+
+    type NotifyingOrderLine() =
+        let propertyChanging =
+            Event<PropertyChangingEventHandler, PropertyChangingEventArgs>()
+
+        let mutable id = 0
+        let mutable orderId = 0
+        let mutable order = Unchecked.defaultof<Order>
+        let mutable sku = ""
+
+        member this.Id
+            with get () = id
+            and set v =
+                propertyChanging.Trigger(this, PropertyChangingEventArgs("Id"))
+                id <- v
+
+        member this.OrderId
+            with get () = orderId
+            and set v =
+                propertyChanging.Trigger(this, PropertyChangingEventArgs("OrderId"))
+                orderId <- v
+
+        member this.Order
+            with get () = order
+            and set v =
+                propertyChanging.Trigger(this, PropertyChangingEventArgs("Order"))
+                order <- v
+
+        member this.Sku
+            with get () = sku
+            and set v =
+                propertyChanging.Trigger(this, PropertyChangingEventArgs("Sku"))
+                sku <- v
+
+        interface INotifyPropertyChanging with
+            [<CLIEvent>]
+            member _.PropertyChanging = propertyChanging.Publish
+
     type NavDbContext(ctx: DbContextOptions<NavDbContext>) =
         inherit DbContext(ctx)
 
-        [<DefaultValue>] val mutable Orders: DbSet<Order>
-        [<DefaultValue>] val mutable OrderLines: DbSet<OrderLine>
+        [<Microsoft.FSharp.Core.DefaultValue>] val mutable Orders: DbSet<Order>
+        [<Microsoft.FSharp.Core.DefaultValue>] val mutable OrderLines: DbSet<OrderLine>
+        [<Microsoft.FSharp.Core.DefaultValue>] val mutable Tags: DbSet<Tag>
+        [<Microsoft.FSharp.Core.DefaultValue>] val mutable NotifyingOrderLines: DbSet<NotifyingOrderLine>
 
         override _.OnModelCreating(modelBuilder: ModelBuilder) =
             modelBuilder.Entity<Order>() |> ignore
             modelBuilder.Entity<OrderLine>() |> ignore
+            modelBuilder.Entity<Tag>() |> ignore
+            modelBuilder.Entity<NotifyingOrderLine>() |> ignore
+            modelBuilder.Entity<Order>().HasMany("Tags").WithMany("Orders") |> ignore
 
     type NavUnitOfWork(ctxFactory: IDbContextFactory<NavDbContext>) =
         inherit UnitOfWork<NavDbContext>(ctxFactory)
@@ -169,3 +218,155 @@ module ChangeJournalNavigationTests =
         Assert.True(result.IsSuccess)
         Assert.Equal(1, order.Lines.Count)
         Assert.Same(order, line.Order)
+
+    [<Fact>]
+    let ``InTransaction rollback restores reference navigation set from null`` () =
+        use dbContextFactory = new SqliteNavContextFactory()
+        use uow = new NavUnitOfWork(dbContextFactory)
+        let order = Order(Name = "target")
+        uow.PrivateContext.Set<Order>().Add(order) |> ignore
+        uow.SaveChanges() |> ignore
+
+        let line = OrderLine(Sku = "nullref")
+        uow.PrivateContext.Set<OrderLine>().Add(line) |> ignore
+        uow.SaveChanges() |> ignore
+        Assert.Null(line.Order)
+
+        let result =
+            uow.InTransaction(fun () ->
+                line.Order <- order
+                ActionState.Abort("boom"))
+
+        Assert.False(result.IsSuccess)
+        Assert.Null(line.Order)
+        Assert.Equal(0, order.Lines.Count)
+
+    [<Fact>]
+    let ``InTransaction rollback restores swapped reference navigation`` () =
+        use dbContextFactory = new SqliteNavContextFactory()
+        use uow = new NavUnitOfWork(dbContextFactory)
+        let order1 = Order(Name = "o1")
+        let order2 = Order(Name = "o2")
+        uow.PrivateContext.Set<Order>().AddRange(order1, order2) |> ignore
+        uow.SaveChanges() |> ignore
+
+        let line = OrderLine(Sku = "swap")
+        uow.PrivateContext.Set<OrderLine>().Add(line) |> ignore
+        line.Order <- order1
+        uow.SaveChanges() |> ignore
+
+        let result =
+            uow.InTransaction(fun () ->
+                line.Order <- order2
+                ActionState.Abort("boom"))
+
+        Assert.False(result.IsSuccess)
+        Assert.Same(order1, line.Order)
+        Assert.Equal(1, order1.Lines.Count)
+        Assert.Equal(0, order2.Lines.Count)
+
+    [<Fact>]
+    let ``InTransaction rollback restores removed collection item`` () =
+        use dbContextFactory = new SqliteNavContextFactory()
+        use uow = new NavUnitOfWork(dbContextFactory)
+        let order = Order(Name = "coll")
+        let line1 = OrderLine(Sku = "a")
+        let line2 = OrderLine(Sku = "b")
+        order.Lines.Add(line1)
+        order.Lines.Add(line2)
+        uow.PrivateContext.Set<Order>().Add(order) |> ignore
+        uow.SaveChanges() |> ignore
+
+        let result =
+            uow.InTransaction(fun () ->
+                order.Lines.Remove(line1) |> ignore
+                ActionState.Abort("boom"))
+
+        Assert.False(result.IsSuccess)
+        Assert.Equal(2, order.Lines.Count)
+        Assert.Contains(line1, order.Lines)
+        Assert.Contains(line2, order.Lines)
+
+    [<Fact>]
+    let ``InTransaction rollback restores collection after SaveChanges`` () =
+        use dbContextFactory = new SqliteNavContextFactory()
+        use uow = new NavUnitOfWork(dbContextFactory)
+        let order = Order(Name = "saved")
+        order.Lines.Add(OrderLine(Sku = "s"))
+        uow.PrivateContext.Set<Order>().Add(order) |> ignore
+        uow.SaveChanges() |> ignore
+
+        let mutable newLine = Unchecked.defaultof<OrderLine>
+        let result =
+            uow.InTransaction(fun () ->
+                newLine <- OrderLine(Sku = "n")
+                uow.PrivateContext.Set<OrderLine>().Add(newLine) |> ignore
+                newLine.Order <- order
+                uow.SaveChanges() |> ignore
+                Assert.Equal(2, order.Lines.Count)
+                ActionState.Abort("boom"))
+
+        Assert.False(result.IsSuccess)
+        Assert.Equal(1, order.Lines.Count)
+        Assert.Equal(EntityState.Detached, uow.PrivateContext.Entry(newLine).State)
+
+    [<Fact>]
+    let ``InTransaction rollback restores collection navigation set to null`` () =
+        use dbContextFactory = new SqliteNavContextFactory()
+        use uow = new NavUnitOfWork(dbContextFactory)
+        let order = Order(Name = "nullcoll")
+        order.Lines.Add(OrderLine(Sku = "a"))
+        order.Lines.Add(OrderLine(Sku = "b"))
+        uow.PrivateContext.Set<Order>().Add(order) |> ignore
+        uow.SaveChanges() |> ignore
+
+        let result =
+            uow.InTransaction(fun () ->
+                order.Lines <- null
+                ActionState.Abort("boom"))
+
+        Assert.False(result.IsSuccess)
+        Assert.NotNull(order.Lines)
+        Assert.Equal(2, order.Lines.Count)
+
+    [<Fact>]
+    let ``InTransaction rollback restores skip navigation`` () =
+        use dbContextFactory = new SqliteNavContextFactory()
+        use uow = new NavUnitOfWork(dbContextFactory)
+        let order = Order(Name = "m2m")
+        let tag = Tag(Name = "t1")
+        order.Tags.Add(tag)
+        uow.PrivateContext.Set<Order>().Add(order) |> ignore
+        uow.SaveChanges() |> ignore
+
+        let result =
+            uow.InTransaction(fun () ->
+                order.Tags.Remove(tag) |> ignore
+                ActionState.Abort("boom"))
+
+        Assert.False(result.IsSuccess)
+        Assert.Equal(1, order.Tags.Count)
+        Assert.Same(tag, Seq.head order.Tags)
+
+    [<Fact>]
+    let ``InTransaction rollback restores navigation of notifying entity`` () =
+        use dbContextFactory = new SqliteNavContextFactory()
+        use uow = new NavUnitOfWork(dbContextFactory)
+        let order1 = Order(Name = "n1")
+        let order2 = Order(Name = "n2")
+        uow.PrivateContext.Set<Order>().AddRange(order1, order2) |> ignore
+        uow.SaveChanges() |> ignore
+
+        let line = NotifyingOrderLine()
+        line.Sku <- "n"
+        uow.PrivateContext.Set<NotifyingOrderLine>().Add(line) |> ignore
+        line.Order <- order1
+        uow.SaveChanges() |> ignore
+
+        let result =
+            uow.InTransaction(fun () ->
+                line.Order <- order2
+                ActionState.Abort("boom"))
+
+        Assert.False(result.IsSuccess)
+        Assert.Same(order1, line.Order)
