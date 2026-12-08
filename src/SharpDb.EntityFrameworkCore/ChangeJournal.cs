@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Linq.Expressions;
+using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Metadata;
@@ -184,12 +185,28 @@ internal sealed class ChangeJournal : IChangeJournal
                 notifier.PropertyChanging += _onPropertyChanging;
                 _ops.Push(Operation.UnregisterPropertyTracking(entry));
             }
-            if (navigations is not null)
-                _ops.Push(Operation.NavigationRestore(navigations));
+
+            foreach (var property in GeneratedValues.GetProperties(entry.Metadata))
+            {
+                PropertyChange change = new(notifier, _currentSavepointId, property.Name);
+                if (_propertyChanges.Add(change))
+                {
+                    _ops.Push(Operation.PropertyRestore(entry, property.Name, GeneratedValues.GetRestoreValue(entry, property)));
+                }
+            }
+
+            if (navigations is not null) _ops.Push(Operation.NavigationRestore(navigations));
         }
         else
         {
-            _ops.Push(Operation.SnapshotRestore(entry, entry.CurrentValues.Clone(), navigations));
+            PropertyValues snapshot = entry.CurrentValues.Clone();
+
+            foreach (var property in GeneratedValues.GetProperties(entry.Metadata))
+            {
+                snapshot[property.Name] = GeneratedValues.GetRestoreValue(entry, property);
+            }
+
+            _ops.Push(Operation.SnapshotRestore(entry, snapshot, navigations));
         }
     }
 
@@ -283,6 +300,46 @@ internal sealed class ChangeJournal : IChangeJournal
     private readonly record struct PropertyChange(object Entity, int SavePointId, string PropertyName)
     {
         public static PropertyChange Marker(object entity) => new(entity, 0, "");
+    }
+
+    private static class GeneratedValues
+    {
+        private static readonly ConcurrentDictionary<Type, object?> s_defaults = [];
+        private static readonly ConcurrentDictionary<IEntityType, IProperty[]> s_tracked = [];
+
+        /// <summary>
+        /// Properties EF can write without raising <c>PropertyChanging</c>: keys, foreign keys
+        /// (key propagation) and store-generated values.
+        /// </summary>
+        public static IProperty[] GetProperties(IEntityType entityType)
+            => s_tracked.GetOrAdd(entityType, static t =>
+            [
+                .. t.GetProperties()
+                    .Where(p => p.IsKey()
+                        || p.IsForeignKey()
+                        || p.ValueGenerated != ValueGenerated.Never)
+            ]);
+
+        /// <summary>
+        /// Value to restore a key property to. A key still holding an EF-assigned temporary
+        /// placeholder is reset to its sentinel (the value EF treats as "not set", so re-adding
+        /// the entity generates a fresh key); any other value is kept as is.
+        /// </summary>
+        public static object? GetRestoreValue(EntityEntry entry, IProperty property)
+        {
+            if (!entry.Property(property.Name).IsTemporary)
+                return entry.CurrentValues[property.Name];
+            if (property.Sentinel is not null)
+                return property.Sentinel;
+            if (property.IsNullable)
+                return null;
+            return s_defaults.GetOrAdd(property.ClrType, static t =>
+            {
+                if (!t.IsValueType) return null;
+                if (Nullable.GetUnderlyingType(t) is not null) return null;
+                return RuntimeHelpers.GetUninitializedObject(t);
+            });
+        }
     }
 
     private static class Navigations
