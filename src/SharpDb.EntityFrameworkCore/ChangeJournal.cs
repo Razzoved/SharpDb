@@ -175,7 +175,12 @@ internal sealed class ChangeJournal : IChangeJournal
         PropertyChange key = new(sender, _currentSavepointId, e.PropertyName);
         if (_propertyChanges.Add(key))
         {
-            var entry = _db.Entry(sender);
+            EntityEntry entry;
+
+            // Lookup only, no detection needed
+            (bool autoDetect, _db.ChangeTracker.AutoDetectChangesEnabled) = (_db.ChangeTracker.AutoDetectChangesEnabled, false);
+            try { entry = _db.Entry(sender); }
+            finally { _db.ChangeTracker.AutoDetectChangesEnabled = autoDetect; }
 
             // Ignore properties that are not part of model. This may be changed in the future.
             var prop = entry.Metadata.FindProperty(e.PropertyName);
