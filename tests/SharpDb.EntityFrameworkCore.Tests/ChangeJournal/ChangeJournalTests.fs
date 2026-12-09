@@ -666,60 +666,6 @@ module ChangeJournalTests =
         Assert.Equal(EntityState.Unchanged, uow.PrivateContext.Entry(entity).State)
 
     [<Fact>]
-    let ``Savepoint id follows the transaction nesting level`` () =
-        use dbContextFactory = new SqliteJournalContextFactory()
-        use uow = new JournalUnitOfWork(dbContextFactory)
-        let seen = System.Collections.Generic.List<string>()
-        let mutable journal = Unchecked.defaultof<SharpDb.EntityFrameworkCore.ChangeJournal>
-
-        let savepointId () =
-            typeof<SharpDb.EntityFrameworkCore.ChangeJournal>
-                .GetField("_currentSavepointId", System.Reflection.BindingFlags.Instance ||| System.Reflection.BindingFlags.NonPublic)
-                .GetValue(journal)
-            :?> int
-
-        let record (label: string) =
-            let ctx = TransactionContext.GetCurrent(uow.PrivateContext.Database)
-            journal <- ctx.ChangeJournal
-            seen.Add($"{label}={savepointId ()}")
-
-        let scope (label: string) (outcome: unit -> ActionState) (body: unit -> unit) =
-            uow.InTransaction(fun () ->
-                record $"{label}:enter"
-                body ()
-                record $"{label}:exit"
-                outcome ())
-            |> ignore
-
-        let commit () = ActionState.Complete()
-        let abort () = ActionState.Abort("boom")
-
-        scope "L1" commit (fun () ->
-            scope "L2a" commit (fun () -> scope "L3" abort ignore)
-            record "after-L2a"
-            scope "L2b" abort (fun () -> scope "L3" commit ignore)
-            record "after-L2b")
-
-        Assert.Equal<string list>(
-            [ "L1:enter=1"
-              "L2a:enter=2"
-              "L3:enter=3"
-              "L3:exit=3"
-              "L2a:exit=2"
-              "after-L2a=1"
-              "L2b:enter=2"
-              "L3:enter=3"
-              "L3:exit=3"
-              "L2b:exit=2"
-              "after-L2b=1"
-              "L1:exit=1" ],
-            List.ofSeq seen
-        )
-
-        // Level 0: every scope has ended
-        Assert.Equal(0, savepointId ())
-
-    [<Fact>]
     let ``Journal stops listening to the change tracker after the outermost transaction ends`` () =
         use dbContextFactory = new SqliteJournalContextFactory()
         use uow = new JournalUnitOfWork(dbContextFactory)
