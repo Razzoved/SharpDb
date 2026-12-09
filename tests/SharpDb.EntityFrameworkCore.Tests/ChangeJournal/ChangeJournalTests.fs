@@ -500,3 +500,167 @@ module ChangeJournalTests =
 
         Assert.True(result.IsSuccess)
         Assert.True(outer.Id > 0)
+
+    [<Fact>]
+    let ``InTransaction rollback restores values of tracked entity modified and saved`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = seedEntity uow "Original"
+
+        let result =
+            uow.InTransaction(fun () ->
+                entity.Name <- "Changed"
+                uow.SaveChanges() |> ignore
+                ActionState.Abort("boom"))
+
+        Assert.False(result.IsSuccess)
+        Assert.Equal("Original", entity.Name)
+        Assert.Equal(EntityState.Unchanged, uow.PrivateContext.Entry(entity).State)
+
+    [<Fact>]
+    let ``InTransaction rollback keeps original values of entity that was already Modified`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = seedEntity uow "Original"
+        entity.Name <- "Pending"
+        uow.Repository.Update(entity)
+
+        let result =
+            uow.InTransaction(fun () ->
+                entity.Name <- "Changed"
+                uow.SaveChanges() |> ignore
+                ActionState.Abort("boom"))
+
+        let entry = uow.PrivateContext.Entry(entity)
+        Assert.False(result.IsSuccess)
+        Assert.Equal("Pending", entity.Name)
+        Assert.Equal(EntityState.Modified, entry.State)
+        Assert.Equal("Original", entry.OriginalValues.GetValue<string>("Name"))
+
+    [<Fact>]
+    let ``Nested rollback restores values saved in the outer transaction`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = seedEntity uow "Original"
+
+        let outer =
+            uow.InTransaction(fun () ->
+                entity.Name <- "Outer"
+                uow.SaveChanges() |> ignore
+
+                let inner =
+                    uow.InTransaction(fun () ->
+                        entity.Name <- "Inner"
+                        uow.SaveChanges() |> ignore
+                        ActionState.Abort("inner boom"))
+
+                let entry = uow.PrivateContext.Entry(entity)
+                Assert.False(inner.IsSuccess)
+                Assert.Equal("Outer", entity.Name)
+                Assert.Equal(EntityState.Unchanged, entry.State)
+                Assert.Equal("Outer", entry.OriginalValues.GetValue<string>("Name"))
+                ActionState.Complete())
+
+        Assert.True(outer.IsSuccess)
+        Assert.Equal("Outer", entity.Name)
+
+    [<Fact>]
+    let ``Nested rollback then outer rollback restores values from before both`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = seedEntity uow "Original"
+
+        let outer =
+            uow.InTransaction(fun () ->
+                entity.Name <- "Outer"
+                uow.SaveChanges() |> ignore
+
+                let inner =
+                    uow.InTransaction(fun () ->
+                        entity.Name <- "Inner"
+                        uow.SaveChanges() |> ignore
+                        ActionState.Abort("inner boom"))
+
+                Assert.False(inner.IsSuccess)
+                Assert.Equal("Outer", entity.Name)
+                ActionState.Abort("outer boom"))
+
+        let entry = uow.PrivateContext.Entry(entity)
+        Assert.False(outer.IsSuccess)
+        Assert.Equal("Original", entity.Name)
+        Assert.Equal(EntityState.Unchanged, entry.State)
+        Assert.Equal("Original", entry.OriginalValues.GetValue<string>("Name"))
+
+    [<Fact>]
+    let ``Nested rollback restores notifying entity values saved in the outer transaction`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = JournalNotifyingEntity()
+        entity.Name <- "Original"
+        uow.NotifyingRepository.Add(entity)
+        uow.SaveChanges() |> ignore
+
+        let outer =
+            uow.InTransaction(fun () ->
+                entity.Name <- "Outer"
+                uow.SaveChanges() |> ignore
+
+                let inner =
+                    uow.InTransaction(fun () ->
+                        entity.Name <- "Inner"
+                        uow.SaveChanges() |> ignore
+                        ActionState.Abort("inner boom"))
+
+                Assert.False(inner.IsSuccess)
+                Assert.Equal("Outer", entity.Name)
+                Assert.Equal(EntityState.Unchanged, uow.PrivateContext.Entry(entity).State)
+                ActionState.Abort("outer boom"))
+
+        Assert.False(outer.IsSuccess)
+        Assert.Equal("Original", entity.Name)
+        Assert.Equal(EntityState.Unchanged, uow.PrivateContext.Entry(entity).State)
+
+    [<Fact>]
+    let ``Sibling and deeper nested scopes restore notifying entity values step by step`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = JournalNotifyingEntity()
+        entity.Name <- "Original"
+        uow.NotifyingRepository.Add(entity)
+        uow.SaveChanges() |> ignore
+        let seen = System.Collections.Generic.List<string>()
+
+        let outer =
+            uow.InTransaction(fun () ->
+                entity.Name <- "Outer"
+                uow.SaveChanges() |> ignore
+
+                // sibling 1: nested two levels deep, inner-most aborts, middle commits
+                uow.InTransaction(fun () ->
+                    entity.Name <- "Middle"
+                    uow.SaveChanges() |> ignore
+
+                    uow.InTransaction(fun () ->
+                        entity.Name <- "Deep"
+                        uow.SaveChanges() |> ignore
+                        ActionState.Abort("deep boom"))
+                    |> ignore
+
+                    seen.Add(entity.Name)
+                    ActionState.Complete())
+                |> ignore
+
+                // sibling 2: aborts
+                uow.InTransaction(fun () ->
+                    entity.Name <- "Sibling"
+                    uow.SaveChanges() |> ignore
+                    ActionState.Abort("sibling boom"))
+                |> ignore
+
+                seen.Add(entity.Name)
+                ActionState.Abort("outer boom"))
+
+        Assert.False(outer.IsSuccess)
+        Assert.Equal<string list>([ "Middle"; "Middle" ], List.ofSeq seen)
+        Assert.Equal("Original", entity.Name)
+        Assert.Equal(EntityState.Unchanged, uow.PrivateContext.Entry(entity).State)
