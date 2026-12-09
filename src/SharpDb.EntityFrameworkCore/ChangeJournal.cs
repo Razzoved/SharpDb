@@ -250,18 +250,14 @@ internal sealed class ChangeJournal : IChangeJournal
             string? propertyName = e.PropertyName;
             if (!string.IsNullOrWhiteSpace(propertyName))
             {
-                if (_changedValues is not null)
+                // Only the first change of a property is captured; later ones keep the value from before it
+                _changedValues ??= [];
+                ref var changedValue = ref CollectionsMarshal.GetValueRefOrAddDefault(_changedValues, propertyName, out bool exists);
+                if (!exists)
                 {
-                    ref var changedValue = ref CollectionsMarshal.GetValueRefOrNullRef(_changedValues, propertyName);
-                    if (Unsafe.IsNullRef(ref changedValue))
-                    {
-                        object? value = _currentValues[propertyName];
-                        changedValue = (false, value, OriginalOf(_entry, propertyName, value));
-                    }
-                    return;
+                    object? value = _currentValues[propertyName];
+                    changedValue = (false, value, OriginalOf(_entry, propertyName, value));
                 }
-                object? current = _currentValues[propertyName];
-                _changedValues = new() { [propertyName] = (false, current, OriginalOf(_entry, propertyName, current)) };
             }
         }
 
