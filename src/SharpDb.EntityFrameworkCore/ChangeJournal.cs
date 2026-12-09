@@ -35,22 +35,28 @@ internal sealed class ChangeJournal : IChangeJournal
 
     public void Start()
     {
-        // Enumerating the entries detects changes made to tracked entities so far (e.g. Unchanged -> Modified).
-        // That happens before the transaction, so it must run before the journal listens: otherwise the
-        // state change is recorded as part of the transaction and its rollback would copy the original
-        // values over the pending ones.
-        var entries = _db.ChangeTracker.Entries().ToArray();
+        if (_db.ChangeTracker.AutoDetectChangesEnabled) _db.ChangeTracker.DetectChanges();
 
         if (_currentSavepointId == 0)
         {
             _db.ChangeTracker.Tracked += _onEntityTracked;
             _db.ChangeTracker.StateChanged += _onEntityStateChanged;
         }
+
         _ops.Push(Operation.SavePoint(ref _currentSavepointId));
-        foreach (var entry in entries)
+
+        (bool prevDetectChanges, _db.ChangeTracker.AutoDetectChangesEnabled) = (_db.ChangeTracker.AutoDetectChangesEnabled, false);
+        try
         {
-            _ops.Push(Operation.StateRestore(entry, entry.State));
-            CaptureValues(entry);
+            foreach (var entry in _db.ChangeTracker.Entries())
+            {
+                _ops.Push(Operation.StateRestore(entry, entry.State));
+                CaptureValues(entry);
+            }
+        }
+        finally
+        {
+            _db.ChangeTracker.AutoDetectChangesEnabled = prevDetectChanges;
         }
     }
 
