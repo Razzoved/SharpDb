@@ -11,6 +11,7 @@
   <ItemGroup>
     <Compile Include="ChangeJournal\ChangeJournalTests.fs" />
     <Compile Include="ChangeJournal\ChangeJournalNavigationTests.fs" />
+    <Compile Include="ChangeJournal\ChangeJournalGeneratedValueTests.fs" />
     <Compile Include="Comparers\CollectionByValuesValueComparerTests.fs" />
     <Compile Include="Converters\Base64ToBase64AesEncryptConverterTests.fs" />
     <Compile Include="Converters\BinaryToBase64AesEncryptConverterTests.fs" />
