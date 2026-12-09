@@ -175,6 +175,13 @@ internal sealed class ChangeJournal : IChangeJournal
         {
             _currentValues = entry.CurrentValues;
             _snapshot = entry.CurrentValues.Clone();
+
+            // Keys, foreign keys and generated values holding temporary values must be reset
+            foreach (IProperty property in GeneratedValues.GetProperties(entry.Metadata))
+            {
+                _snapshot[property.Name] = GeneratedValues.GetRestoreValue(entry, property);
+            }
+
             NavigationSnapshot = Navigations.Capture(entry);
         }
 
@@ -196,6 +203,14 @@ internal sealed class ChangeJournal : IChangeJournal
         {
             _source = entry.Entity;
             _currentValues = entry.CurrentValues;
+
+            // Keys, foreign keys and generated values are written by EF without raising property
+            // notifications, so they are captured up front and always restored.
+            foreach (IProperty property in GeneratedValues.GetProperties(entry.Metadata))
+            {
+                (_changedValues ??= [])[property.Name] = (true, GeneratedValues.GetRestoreValue(entry, property));
+            }
+
             NavigationSnapshot = Navigations.Capture(entry);
             ((INotifyPropertyChanging)_source).PropertyChanging += OnPropertyChanging;
             ((INotifyPropertyChanged)_source).PropertyChanged += OnPropertyChanged;
@@ -248,6 +263,46 @@ internal sealed class ChangeJournal : IChangeJournal
                     changedValue = (true, changedValue.Value);
                 }
             }
+        }
+    }
+
+    private static class GeneratedValues
+    {
+        private static readonly ConcurrentDictionary<Type, object?> s_defaults = [];
+        private static readonly ConcurrentDictionary<IEntityType, IProperty[]> s_tracked = [];
+
+        /// <summary>
+        /// Properties EF can write without raising <c>PropertyChanging</c>: keys, foreign keys
+        /// (key propagation) and store-generated values.
+        /// </summary>
+        public static IProperty[] GetProperties(IEntityType entityType)
+            => s_tracked.GetOrAdd(entityType, static t =>
+            [
+                .. t.GetProperties()
+                    .Where(p => p.IsKey()
+                        || p.IsForeignKey()
+                        || p.ValueGenerated != ValueGenerated.Never)
+            ]);
+
+        /// <summary>
+        /// Value to restore a key property to. A key still holding an EF-assigned temporary
+        /// placeholder is reset to its sentinel (the value EF treats as "not set", so re-adding
+        /// the entity generates a fresh key); any other value is kept as is.
+        /// </summary>
+        public static object? GetRestoreValue(EntityEntry entry, IProperty property)
+        {
+            if (!entry.Property(property.Name).IsTemporary)
+                return entry.CurrentValues[property.Name];
+            if (property.Sentinel is not null)
+                return property.Sentinel;
+            if (property.IsNullable)
+                return null;
+            return s_defaults.GetOrAdd(property.ClrType, static t =>
+            {
+                if (!t.IsValueType) return null;
+                if (Nullable.GetUnderlyingType(t) is not null) return null;
+                return RuntimeHelpers.GetUninitializedObject(t);
+            });
         }
     }
 
