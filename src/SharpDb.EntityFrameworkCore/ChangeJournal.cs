@@ -58,7 +58,7 @@ internal sealed class ChangeJournal : IChangeJournal
         {
             if (op.Type == OperationType.SavePoint)
             {
-                _currentSavepointId = (int)op.Data!;
+                _currentSavepointId = (int)op.Data! - 1;
                 break;
             }
             ReleaseOperation(op);
