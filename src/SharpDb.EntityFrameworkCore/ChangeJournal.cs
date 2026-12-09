@@ -170,7 +170,7 @@ internal sealed class ChangeJournal : IChangeJournal
             if (prop is not null)
             {
                 object? currentValue = entry.CurrentValues[e.PropertyName];
-                _ops.Push(Operation.PropertyRestore(entry, e.PropertyName, currentValue));
+                _ops.Push(Operation.PropertyRestore(entry, e.PropertyName, currentValue, OriginalOf(entry, e.PropertyName, currentValue)));
             }
         }
     }
@@ -191,7 +191,8 @@ internal sealed class ChangeJournal : IChangeJournal
                 PropertyChange change = new(notifier, _currentSavepointId, property.Name);
                 if (_propertyChanges.Add(change))
                 {
-                    _ops.Push(Operation.PropertyRestore(entry, property.Name, GeneratedValues.GetRestoreValue(entry, property)));
+                    object? restore = GeneratedValues.GetRestoreValue(entry, property);
+                    _ops.Push(Operation.PropertyRestore(entry, property.Name, restore, OriginalOf(entry, property.Name, restore)));
                 }
             }
 
@@ -206,7 +207,7 @@ internal sealed class ChangeJournal : IChangeJournal
                 snapshot[property.Name] = GeneratedValues.GetRestoreValue(entry, property);
             }
 
-            _ops.Push(Operation.SnapshotRestore(entry, snapshot, navigations));
+            _ops.Push(Operation.SnapshotRestore(entry, snapshot, OriginalSnapshot(entry), navigations));
         }
     }
 
@@ -220,7 +221,7 @@ internal sealed class ChangeJournal : IChangeJournal
                 break;
             case OperationType.PropertyRestore:
                 {
-                    (string propertyName, _) = ((string, object?))op.Data!;
+                    (string propertyName, _, _) = ((string, object?, object?))op.Data!;
                     _propertyChanges.Remove(new PropertyChange(op.Entry.Entity, _currentSavepointId, propertyName));
                 }
                 break;
@@ -251,19 +252,39 @@ internal sealed class ChangeJournal : IChangeJournal
             case OperationType.PropertyRestore:
                 {
                     INotifyPropertyChanging notifier = (INotifyPropertyChanging)op.Entry.Entity;
-                    (string propertyName, object? value) = ((string, object?))op.Data!;
+                    (string propertyName, object? value, object? original) = ((string, object?, object?))op.Data!;
                     notifier.PropertyChanging -= _onPropertyChanging;
                     if (_propertyChanges.Remove(new PropertyChange(notifier, _currentSavepointId, propertyName)))
+                    {
+                        op.Entry.OriginalValues[propertyName] = original;
                         op.Entry.CurrentValues[propertyName] = value;
+                    }
                     if (_propertyChanges.Contains(PropertyChange.Marker(notifier)))
                         notifier.PropertyChanging += _onPropertyChanging;
                 }
                 break;
             case OperationType.SnapshotRestore:
-                op.Entry.CurrentValues.SetValues((PropertyValues)op.Data!);
+                {
+                    // Original values are restored too: a later state restore (e.g. to Unchanged)
+                    // copies original values over current ones, which would undo this restore.
+                    (PropertyValues current, PropertyValues? original) = ((PropertyValues, PropertyValues?))op.Data!;
+                    op.Entry.OriginalValues.SetValues(original ?? current);
+                    op.Entry.CurrentValues.SetValues(current);
+                }
                 break;
         }
     }
+
+    // Original values only differ from current ones for Modified/Deleted entities; otherwise the
+    // current value is the original, so nothing extra needs to be captured.
+    private static bool HasDistinctOriginals(in EntityEntry entry)
+        => entry.State is EntityState.Modified or EntityState.Deleted;
+
+    private static object? OriginalOf(in EntityEntry entry, string propertyName, object? current)
+        => HasDistinctOriginals(entry) ? entry.OriginalValues[propertyName] : current;
+
+    private static PropertyValues? OriginalSnapshot(in EntityEntry entry)
+        => HasDistinctOriginals(entry) ? entry.OriginalValues.Clone() : null;
 
     private enum OperationType { SavePoint, Detach, StateRestore, SnapshotRestore, UnregisterPropertyTracking, PropertyRestore, NavigationRestore }
 
@@ -284,14 +305,14 @@ internal sealed class ChangeJournal : IChangeJournal
         public static Operation StateRestore(EntityEntry entry, EntityState previousState)
             => new(OperationType.StateRestore) { Entry = entry, State = previousState };
 
-        public static Operation SnapshotRestore(EntityEntry entry, PropertyValues snapshot, Navigations.Snapshot? navigations)
-            => new(OperationType.SnapshotRestore) { Entry = entry, Data = snapshot, NavigationSnapshot = navigations };
+        public static Operation SnapshotRestore(EntityEntry entry, PropertyValues snapshot, PropertyValues? original, Navigations.Snapshot? navigations)
+            => new(OperationType.SnapshotRestore) { Entry = entry, Data = (snapshot, original), NavigationSnapshot = navigations };
 
         public static Operation UnregisterPropertyTracking(EntityEntry entry)
             => new(OperationType.UnregisterPropertyTracking) { Entry = entry };
 
-        public static Operation PropertyRestore(EntityEntry entry, string propertyName, object? currentValue)
-            => new(OperationType.PropertyRestore) { Entry = entry, Data = (propertyName, currentValue) };
+        public static Operation PropertyRestore(EntityEntry entry, string propertyName, object? currentValue, object? originalValue)
+            => new(OperationType.PropertyRestore) { Entry = entry, Data = (propertyName, currentValue, originalValue) };
 
         public static Operation NavigationRestore(Navigations.Snapshot snapshot)
             => new(OperationType.NavigationRestore) { Data = snapshot };
