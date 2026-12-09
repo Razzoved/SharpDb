@@ -779,3 +779,104 @@ module ChangeJournalTests =
 
         Assert.True(committed.IsSuccess)
         Assert.Equal(0, (uow.PrivateContext.Set<JournalEntity>() |> Seq.length))
+
+    [<Fact>]
+    let ``Rollback restores values of entity already Added and modified before the transaction`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = JournalEntity(Name = "A")
+        uow.Repository.Add(entity)
+        entity.Name <- "B" // modified after Add, before the transaction
+
+        let aborted =
+            uow.InTransaction(fun () ->
+                entity.Name <- "C"
+                uow.SaveChanges() |> ignore
+                Assert.True(entity.Id > 0)
+                ActionState.Abort("boom"))
+
+        Assert.False(aborted.IsSuccess)
+        Assert.Equal("B", entity.Name)
+        Assert.Equal(EntityState.Added, uow.PrivateContext.Entry(entity).State)
+        Assert.Equal(0, entity.Id)
+
+        let committed =
+            uow.InTransaction(fun () ->
+                let r = uow.SaveChanges()
+                Assert.True(r.IsSuccess, $"SaveChanges failed: {r.Error}")
+                ActionState.Complete())
+
+        Assert.True(committed.IsSuccess)
+        Assert.Equal("B", (uow.PrivateContext.Set<JournalEntity>() |> Seq.exactlyOne).Name)
+
+    [<Fact>]
+    let ``Rollback restores values of notifying entity already Added and modified before the transaction`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = JournalNotifyingEntity()
+        entity.Name <- "A"
+        uow.NotifyingRepository.Add(entity)
+        entity.Name <- "B"
+
+        let aborted =
+            uow.InTransaction(fun () ->
+                entity.Name <- "C"
+                uow.SaveChanges() |> ignore
+                ActionState.Abort("boom"))
+
+        Assert.False(aborted.IsSuccess)
+        Assert.Equal("B", entity.Name)
+        Assert.Equal(EntityState.Added, uow.PrivateContext.Entry(entity).State)
+        Assert.Equal(0, entity.Id)
+
+        let committed =
+            uow.InTransaction(fun () ->
+                let r = uow.SaveChanges()
+                Assert.True(r.IsSuccess, $"SaveChanges failed: {r.Error}")
+                ActionState.Complete())
+
+        Assert.True(committed.IsSuccess)
+        Assert.Equal("B", (uow.PrivateContext.Set<JournalNotifyingEntity>() |> Seq.exactlyOne).Name)
+
+    [<Fact>]
+    let ``Rollback of entity attached inside the transaction keeps values set before attaching`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = JournalEntity(Name = "A")
+        entity.Name <- "B" // detached, untracked: the journal cannot know about it
+
+        let aborted =
+            uow.InTransaction(fun () ->
+                entity.Name <- "C" // still untracked
+                uow.Repository.Add(entity)
+                entity.Name <- "D" // tracked from here on
+                uow.SaveChanges() |> ignore
+                ActionState.Abort("boom"))
+
+        // Values changed before the entity was tracked cannot be rolled back
+        Assert.False(aborted.IsSuccess)
+        Assert.Equal(EntityState.Detached, uow.PrivateContext.Entry(entity).State)
+        Assert.Equal("C", entity.Name)
+        Assert.Equal(0, entity.Id)
+
+    [<Fact>]
+    let ``Rollback of manually detached modified entity re-attached inside the transaction`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = seedEntity uow "Original"
+        entity.Name <- "Edited"
+        uow.PrivateContext.Entry(entity).State <- EntityState.Detached
+
+        let aborted =
+            uow.InTransaction(fun () ->
+                uow.Repository.Update(entity)
+                uow.SaveChanges() |> ignore
+                ActionState.Abort("boom"))
+
+        Assert.False(aborted.IsSuccess)
+        Assert.Equal(EntityState.Detached, uow.PrivateContext.Entry(entity).State)
+        Assert.Equal("Edited", entity.Name)
+
+        // the update itself was rolled back in the database
+        let stored = uow.PrivateContext.Set<JournalEntity>().AsNoTracking() |> Seq.exactlyOne
+        Assert.Equal("Original", stored.Name)
