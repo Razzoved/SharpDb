@@ -370,3 +370,86 @@ module ChangeJournalNavigationTests =
 
         Assert.False(result.IsSuccess)
         Assert.Same(order1, line.Order)
+
+    [<Fact>]
+    let ``Retry after rollback saves added graph with collection and many-to-many navigations`` () =
+        use dbContextFactory = new SqliteNavContextFactory()
+        use uow = new NavUnitOfWork(dbContextFactory)
+        let order = Order(Name = "retry")
+        let line1 = OrderLine(Sku = "a", Order = order)
+        let line2 = OrderLine(Sku = "b", Order = order)
+        let tag = Tag(Name = "t")
+        order.Lines.Add(line1)
+        order.Lines.Add(line2)
+        order.Tags.Add(tag)
+        tag.Orders.Add(order)
+
+        let aborted =
+            uow.InTransaction(fun () ->
+                uow.PrivateContext.Set<Order>().Add(order) |> ignore
+                let r = uow.SaveChanges()
+                Assert.True(r.IsSuccess, $"SaveChanges failed: {r.Error}")
+                Assert.True(order.Id > 0 && line1.Id > 0 && line2.Id > 0 && tag.Id > 0)
+                Assert.Equal(order.Id, line1.OrderId)
+                ActionState.Abort("transient"))
+
+        // Everything is back to its pre-attempt state and the graph is intact
+        Assert.False(aborted.IsSuccess)
+        Assert.Equal(0, order.Id)
+        Assert.Equal(0, line1.Id)
+        Assert.Equal(0, line2.Id)
+        Assert.Equal(0, tag.Id)
+        Assert.Equal(0, line1.OrderId)
+        Assert.Equal(2, order.Lines.Count)
+        Assert.Equal(1, order.Tags.Count)
+        Assert.Same(order, line1.Order)
+        Assert.Same(tag, order.Tags.[0])
+
+        // The retry saves the complete graph
+        let committed =
+            uow.InTransaction(fun () ->
+                uow.PrivateContext.Set<Order>().Add(order) |> ignore
+                let r = uow.SaveChanges()
+                Assert.True(r.IsSuccess, $"SaveChanges failed: {r.Error}")
+                ActionState.Complete())
+
+        Assert.True(committed.IsSuccess)
+        uow.PrivateContext.ChangeTracker.Clear()
+
+        let saved =
+            uow.PrivateContext.Set<Order>().Include("Lines").Include("Tags") |> Seq.exactlyOne
+
+        Assert.Equal("retry", saved.Name)
+        Assert.Equal(2, saved.Lines.Count)
+        Assert.Equal(1, saved.Tags.Count)
+        Assert.Equal(1, (uow.PrivateContext.Set<Order>() |> Seq.length))
+        Assert.Equal(2, (uow.PrivateContext.Set<OrderLine>() |> Seq.length))
+
+    [<Fact>]
+    let ``Nested rollback keeps outer saved collection while restoring inner collection changes`` () =
+        use dbContextFactory = new SqliteNavContextFactory()
+        use uow = new NavUnitOfWork(dbContextFactory)
+        let order = Order(Name = "outer")
+        let kept = OrderLine(Sku = "kept", Order = order)
+        order.Lines.Add(kept)
+
+        let outer =
+            uow.InTransaction(fun () ->
+                uow.PrivateContext.Set<Order>().Add(order) |> ignore
+                uow.SaveChanges() |> ignore
+
+                let inner =
+                    uow.InTransaction(fun () ->
+                        let extra = OrderLine(Sku = "extra", Order = order)
+                        order.Lines.Add(extra)
+                        uow.SaveChanges() |> ignore
+                        ActionState.Abort("inner boom"))
+
+                Assert.False(inner.IsSuccess)
+                Assert.Equal(1, order.Lines.Count)
+                Assert.Same(kept, order.Lines.[0])
+                Assert.True(order.Id > 0 && kept.Id > 0)
+                ActionState.Complete())
+
+        Assert.True(outer.IsSuccess)
+        Assert.Equal(1, (uow.PrivateContext.Set<OrderLine>() |> Seq.length))
