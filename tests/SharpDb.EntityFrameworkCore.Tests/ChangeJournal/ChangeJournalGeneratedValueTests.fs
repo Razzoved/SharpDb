@@ -517,3 +517,62 @@ module ChangeJournalGeneratedValueTests =
         Assert.True(committed.IsSuccess)
         Assert.True(parent.Id > 0)
         Assert.Equal(parent.Id, child.ParentId)
+
+    [<Fact>]
+    let ``Foreign key of already Modified dependent is restored with its original on rollback`` () =
+        use f = new GeneratedValueContextFactory()
+        use uow = new GeneratedValueUnitOfWork(f)
+        let p1 = ParentEntity(Name = "p1")
+        let p2 = ParentEntity(Name = "p2")
+        uow.Parents.Add(p1)
+        uow.Parents.Add(p2)
+        let child = ChildEntity(Parent = p1)
+        uow.Children.Add(child)
+        uow.SaveChanges() |> ignore
+
+        // pending (not yet saved) re-parenting, done before the transaction like the generator does
+        child.ParentId <- p2.Id
+        uow.Children.Update(child)
+        let entry = uow.Ctx.Entry(child)
+        Assert.Equal(EntityState.Modified, entry.State)
+        Assert.Equal(p1.Id, entry.OriginalValues.GetValue<int>("ParentId"))
+
+        let result =
+            uow.InTransaction(fun () ->
+                let saved = uow.SaveChanges()
+                Assert.True(saved.IsSuccess, $"SaveChanges failed: {saved.Error}")
+                ActionState.Abort("boom"))
+
+        Assert.False(result.IsSuccess)
+        Assert.Equal(p2.Id, child.ParentId)
+        Assert.Equal(EntityState.Modified, entry.State)
+        Assert.Equal(p1.Id, entry.OriginalValues.GetValue<int>("ParentId"))
+
+    [<Fact>]
+    let ``Foreign key of already Modified notifying dependent is restored with its original on rollback`` () =
+        use f = new GeneratedValueContextFactory()
+        use uow = new GeneratedValueUnitOfWork(f)
+        let p1 = NotifyingParent()
+        let p2 = NotifyingParent()
+        uow.NParents.Add(p1)
+        uow.NParents.Add(p2)
+        let child = NotifyingChild(Parent = p1)
+        uow.NChildren.Add(child)
+        uow.SaveChanges() |> ignore
+
+        child.ParentId <- p2.Id
+        uow.NChildren.Update(child)
+        let entry = uow.Ctx.Entry(child)
+        Assert.Equal(EntityState.Modified, entry.State)
+        Assert.Equal(p1.Id, entry.OriginalValues.GetValue<int>("ParentId"))
+
+        let result =
+            uow.InTransaction(fun () ->
+                let saved = uow.SaveChanges()
+                Assert.True(saved.IsSuccess, $"SaveChanges failed: {saved.Error}")
+                ActionState.Abort("boom"))
+
+        Assert.False(result.IsSuccess)
+        Assert.Equal(p2.Id, child.ParentId)
+        Assert.Equal(EntityState.Modified, entry.State)
+        Assert.Equal(p1.Id, entry.OriginalValues.GetValue<int>("ParentId"))
