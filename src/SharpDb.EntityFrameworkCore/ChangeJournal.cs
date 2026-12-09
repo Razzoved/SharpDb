@@ -168,13 +168,17 @@ internal sealed class ChangeJournal : IChangeJournal
 
     private sealed class SnapshotRestoreOperation : IOperation
     {
+        private readonly EntityEntry _entry;
         private readonly PropertyValues _currentValues;
         private readonly PropertyValues _snapshot;
+        private readonly PropertyValues? _originalSnapshot;
 
         public SnapshotRestoreOperation(EntityEntry entry)
         {
+            _entry = entry;
             _currentValues = entry.CurrentValues;
             _snapshot = entry.CurrentValues.Clone();
+            _originalSnapshot = HasDistinctOriginals(entry) ? entry.OriginalValues.Clone() : null;
 
             // Keys, foreign keys and generated values holding temporary values must be reset
             foreach (IProperty property in GeneratedValues.GetProperties(entry.Metadata))
@@ -189,18 +193,23 @@ internal sealed class ChangeJournal : IChangeJournal
 
         public void Undo(DbContext context)
         {
+            // Original values are restored too: a later state restore (e.g. to Unchanged)
+            // copies original values over current ones, which would undo this restore.
+            _entry.OriginalValues.SetValues(_originalSnapshot ?? _snapshot);
             _currentValues.SetValues(_snapshot);
         }
     }
 
     private sealed class PropertyRestoreOperation : IOperation
     {
+        private readonly EntityEntry _entry;
         private readonly object _source;
         private readonly PropertyValues _currentValues;
-        private Dictionary<string, (bool IsChanged, object? Value)>? _changedValues;
+        private Dictionary<string, (bool IsChanged, object? Value, object? Original)>? _changedValues;
 
         public PropertyRestoreOperation(EntityEntry entry)
         {
+            _entry = entry;
             _source = entry.Entity;
             _currentValues = entry.CurrentValues;
 
@@ -208,7 +217,8 @@ internal sealed class ChangeJournal : IChangeJournal
             // notifications, so they are captured up front and always restored.
             foreach (IProperty property in GeneratedValues.GetProperties(entry.Metadata))
             {
-                (_changedValues ??= [])[property.Name] = (true, GeneratedValues.GetRestoreValue(entry, property));
+                object? value = GeneratedValues.GetRestoreValue(entry, property);
+                (_changedValues ??= [])[property.Name] = (true, value, OriginalOf(entry, property.Name, value));
             }
 
             NavigationSnapshot = Navigations.Capture(entry);
@@ -228,6 +238,7 @@ internal sealed class ChangeJournal : IChangeJournal
                 {
                     if (data.IsChanged)
                     {
+                        _entry.OriginalValues[propertyName] = data.Original;
                         _currentValues[propertyName] = data.Value;
                     }
                 }
@@ -244,11 +255,13 @@ internal sealed class ChangeJournal : IChangeJournal
                     ref var changedValue = ref CollectionsMarshal.GetValueRefOrNullRef(_changedValues, propertyName);
                     if (Unsafe.IsNullRef(ref changedValue))
                     {
-                        changedValue = (false, _currentValues[propertyName]);
+                        object? value = _currentValues[propertyName];
+                        changedValue = (false, value, OriginalOf(_entry, propertyName, value));
                     }
                     return;
                 }
-                _changedValues = new() { [propertyName] = (false, _currentValues[propertyName]) };
+                object? current = _currentValues[propertyName];
+                _changedValues = new() { [propertyName] = (false, current, OriginalOf(_entry, propertyName, current)) };
             }
         }
 
@@ -260,11 +273,19 @@ internal sealed class ChangeJournal : IChangeJournal
                 ref var changedValue = ref CollectionsMarshal.GetValueRefOrNullRef(_changedValues!, propertyName);
                 if (!Unsafe.IsNullRef(ref changedValue))
                 {
-                    changedValue = (true, changedValue.Value);
+                    changedValue = (true, changedValue.Value, changedValue.Original);
                 }
             }
         }
     }
+
+    // Original values only differ from current ones for Modified/Deleted entities; otherwise the
+    // current value is the original, so nothing extra needs to be captured.
+    private static bool HasDistinctOriginals(in EntityEntry entry)
+        => entry.State is EntityState.Modified or EntityState.Deleted;
+
+    private static object? OriginalOf(in EntityEntry entry, string propertyName, object? current)
+        => HasDistinctOriginals(entry) ? entry.OriginalValues[propertyName] : current;
 
     private static class GeneratedValues
     {
