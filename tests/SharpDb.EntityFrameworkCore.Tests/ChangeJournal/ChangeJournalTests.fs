@@ -746,3 +746,36 @@ module ChangeJournalTests =
         uow.Repository.Add(JournalEntity(Name = "After"))
 
         Assert.Equal(before, opCount ())
+
+    [<Fact>]
+    let ``InTransaction rollback restores entity that was modified and then marked Deleted before the transaction`` () =
+        use dbContextFactory = new SqliteJournalContextFactory()
+        use uow = new JournalUnitOfWork(dbContextFactory)
+        let entity = seedEntity uow "Original"
+        entity.Name <- "Pending"
+        uow.Repository.Update(entity)
+        uow.Repository.Delete(entity)
+        Assert.Equal(EntityState.Deleted, uow.PrivateContext.Entry(entity).State)
+
+        let result =
+            uow.InTransaction(fun () ->
+                let saved = uow.SaveChanges()
+                Assert.True(saved.IsSuccess, $"SaveChanges failed: {saved.Error}")
+                Assert.Equal(EntityState.Detached, uow.PrivateContext.Entry(entity).State)
+                ActionState.Abort("boom"))
+
+        let entry = uow.PrivateContext.Entry(entity)
+        Assert.False(result.IsSuccess)
+        Assert.Equal(EntityState.Deleted, entry.State)
+        Assert.Equal("Pending", entity.Name)
+        Assert.Equal("Original", entry.OriginalValues.GetValue<string>("Name"))
+
+        // The delete was rolled back in the database too: committing it now removes the row
+        let committed =
+            uow.InTransaction(fun () ->
+                let saved = uow.SaveChanges()
+                Assert.True(saved.IsSuccess, $"SaveChanges failed: {saved.Error}")
+                ActionState.Complete())
+
+        Assert.True(committed.IsSuccess)
+        Assert.Equal(0, (uow.PrivateContext.Set<JournalEntity>() |> Seq.length))
